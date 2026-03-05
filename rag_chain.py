@@ -76,6 +76,27 @@ _GOODBYE_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# ---------------------------------------------------------------------------
+# [FIX 1] KIIT NEXUS link — only append when the user is explicitly asking
+#         about KIIT NEXUS itself, not just any KIIT topic.
+# ---------------------------------------------------------------------------
+_NEXUS_QUESTION_PATTERNS = re.compile(
+    r"\b(kiit\s*nexus|nexus\s*communit|nexus\s*domain|nexus\s*project|nexus\s*event|"
+    r"kiitnexus|nexus\s*app|nexus\s*chatbot|nexus\s*platform|nexus\s*team)\b",
+    re.IGNORECASE,
+)
+
+# Sentence to strip if the LLM adds it when it shouldn't
+_NEXUS_LINK_PATTERN = re.compile(
+    r"\s*For more info on KIIT NEXUS,?\s*visit their official website:\s*https://kiitnexus\.in/?\s*\.?",
+    re.IGNORECASE,
+)
+
+IRRELEVANT_RESPONSE = (
+    "I can only answer questions related to KIIT University and the KIIT Nexus community. "
+    "Please ask a relevant question."
+)
+
 
 def _time_of_day() -> str:
     """Return 'morning', 'afternoon', or 'evening' based on the current local time."""
@@ -106,6 +127,16 @@ def is_goodbye(text: str) -> bool:
     return bool(_GOODBYE_PATTERNS.match(text.strip()))
 
 
+def is_nexus_question(text: str) -> bool:
+    """Return True only when the user is explicitly asking about KIIT NEXUS."""
+    return bool(_NEXUS_QUESTION_PATTERNS.search(text.strip()))
+
+
+def strip_nexus_link(answer: str) -> str:
+    """Remove the auto-appended KIIT NEXUS link from answers that don't need it."""
+    return _NEXUS_LINK_PATTERN.sub("", answer).strip()
+
+
 def get_random_greeting() -> str:
     """Pick a random greeting from the pool and adjust it for time of day."""
     greeting = random.choice(GREETINGS_POOL)
@@ -123,8 +154,9 @@ def get_random_greeting() -> str:
 
 
 # ---------------------------------------------------------------------------
-# System prompt — deliberately does NOT include a greeting instruction
-# because greetings are handled externally
+# System prompt
+# Rule 12 now ONLY fires when the user explicitly asks about KIIT NEXUS.
+# The post-processing in streamlit_app.py provides a secondary safety net.
 # ---------------------------------------------------------------------------
 SYSTEM_PROMPT = """You are KIITMate, a helpful and friendly assistant for the Kalinga Institute of Industrial Technology (KIIT), Bhubaneswar.
 
@@ -157,7 +189,8 @@ FEE RULES (IMPORTANT):
 SOCIETIES RULES (IMPORTANT):
 10. "Technical societies at KIIT" or "societies at KIIT" or "clubs at KIIT" = answer about KSAC (KIIT Student Activity Centre) societies like KRS, Konnexions, IEEE, GDG, MLSA, CyberVault, AISoC, etc.
 11. "Tech domains at KIIT NEXUS" or "KIIT NEXUS domains" = answer about KIIT NEXUS project domains: Web Development, Android Development, Flutter Development, Machine Learning.
-12. KIIT NEXUS is a student-built application/chatbot — it is NOT a KIIT society. Do NOT confuse KIIT NEXUS domains with KIIT university societies. When questioned about KIIT NEXUS, ALWAYS append this exact sentence to the end of your answer: "For more info on KIIT NEXUS, visit their official website: https://kiitnexus.in/"
+12. KIIT NEXUS is a student-built application/chatbot — it is NOT a KIIT society. Do NOT confuse KIIT NEXUS domains with KIIT university societies.
+    IMPORTANT: ONLY append the line "For more info on KIIT NEXUS, visit their official website: https://kiitnexus.in/" if the user's question is EXPLICITLY and SPECIFICALLY about KIIT NEXUS (e.g. asks about "KIIT NEXUS", "nexus app", "nexus domains", "nexus community"). Do NOT add this line for any other question, including general KIIT questions, SAP portal, societies, fees, or admissions.
 
 Context: 
 {context}
@@ -189,10 +222,14 @@ def build_chain():
         embedding_function=embeddings
     )
 
-    # Retriever — fetch top 8 most relevant chunks to handle multi-intent/complex queries
+    # [FIX] Switched from similarity → MMR for better retrieval diversity.
+    # fetch_k=20 candidates, then MMR picks the best 6 with minimal redundancy.
     retriever = vectorstore.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 8}
+        search_type="mmr",
+        search_kwargs={
+            "k": 6,
+            "fetch_k": 20
+        }
     )
 
     # Groq LLM — free, fast, no credit card
@@ -228,4 +265,6 @@ def build_chain():
         verbose=False
     )
 
-    return chain
+    # Return both chain AND retriever so the UI layer can do a retriever-based
+    # relevance check before invoking the full chain (Issue 3 fix).
+    return chain, retriever
